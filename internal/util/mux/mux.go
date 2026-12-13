@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/go-gost/core/common/bufpool"
 	"github.com/go-gost/x/ctx"
 	"github.com/hashicorp/yamux"
 	smux "github.com/xtaci/smux"
@@ -119,8 +120,34 @@ type smuxSession struct {
 	session *smux.Session
 }
 
+// writeBuffersConn gives smux's sendLoop a WriteBuffers method so it takes its
+// scatter-gather path. Without it, smux allocates a fixed 64KB+8 send buffer per
+// session that lives as long as the session (~7900 tunnels per out-worker =
+// ~560MB of RSS, measured via pprof on 91.107.173.117, 2026-12-13). Here each
+// frame is copied into a pooled buffer held only for the duration of one Write,
+// so the bytes on the wire (one Write per smux frame) are unchanged.
+type writeBuffersConn struct {
+	net.Conn
+}
+
+func (c *writeBuffersConn) WriteBuffers(v [][]byte) (int, error) {
+	size := 0
+	for _, b := range v {
+		size += len(b)
+	}
+	buf := bufpool.Get(size)
+	off := 0
+	for _, b := range v {
+		off += copy(buf[off:], b)
+	}
+	n, err := c.Conn.Write(buf[:size])
+	bufpool.Put(buf)
+	return n, err
+}
+
 func newSMUXClientSession(conn net.Conn, cfg *Config) (Session, error) {
-	s, err := smux.Client(conn, convertConfig(cfg))
+	// s, err := smux.Client(conn, convertConfig(cfg))
+	s, err := smux.Client(&writeBuffersConn{Conn: conn}, convertConfig(cfg))
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +158,8 @@ func newSMUXClientSession(conn net.Conn, cfg *Config) (Session, error) {
 }
 
 func newSMUXServerSession(conn net.Conn, cfg *Config) (Session, error) {
-	s, err := smux.Server(conn, convertConfig(cfg))
+	// s, err := smux.Server(conn, convertConfig(cfg))
+	s, err := smux.Server(&writeBuffersConn{Conn: conn}, convertConfig(cfg))
 	if err != nil {
 		return nil, err
 	}
