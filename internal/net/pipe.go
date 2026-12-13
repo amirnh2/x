@@ -12,7 +12,15 @@ import (
 const (
 	// tcpWaitTimeout implements a TCP half-close timeout.
 	tcpWaitTimeout = 10 * time.Second
+
+	// pipeSmallBufferSize is the buffer a pipe half waits for data with
+	// while the flow is idle.
+	pipeSmallBufferSize = 2 * 1024
 )
+
+// pipeIdleSwitch: a read that waited at least this long means the flow is
+// idle, so the pipe half gives its big buffer back. Variable for tests.
+var pipeIdleSwitch = time.Second
 
 // PipeOption configures the behaviour of Pipe.
 type PipeOption func(*pipeOptions)
@@ -91,8 +99,20 @@ func pipeHalf(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time
 		halfClose(src, dst)
 	}()
 
-	buf := bufpool.Get(bufferSize / 2)
-	defer bufpool.Put(buf)
+	// buf := bufpool.Get(bufferSize / 2)
+	// defer bufpool.Put(buf)
+	//
+	// Holding a 32KB buffer per direction for the whole life of the
+	// connection pins ~64KB per proxied stream even while it sits idle in
+	// Read. Wait for data with a small buffer instead and only use the big
+	// one while data is flowing: upgrade when a read fills the small buffer,
+	// drop back after a read that had to wait at least pipeIdleSwitch.
+	bigSize := bufferSize / 2
+	buf := bufpool.Get(pipeSmallBufferSize)
+	small := true
+	defer func() {
+		bufpool.Put(buf)
+	}()
 
 	// 创建带超时的读取器
 	reader := &readDeadliner{
@@ -114,6 +134,7 @@ func pipeHalf(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time
 			}
 
 			// 读取数据
+			start := time.Now()
 			nr, err := reader.Read(buf)
 			if err != nil {
 				if err != io.EOF {
@@ -126,6 +147,18 @@ func pipeHalf(ctx context.Context, src, dst io.ReadWriteCloser, readTimeout time
 			_, err = dst.Write(buf[:nr])
 			if err != nil {
 				return err
+			}
+
+			if small {
+				if nr == len(buf) {
+					bufpool.Put(buf)
+					buf = bufpool.Get(bigSize)
+					small = false
+				}
+			} else if nr < len(buf) && time.Since(start) >= pipeIdleSwitch {
+				bufpool.Put(buf)
+				buf = bufpool.Get(pipeSmallBufferSize)
+				small = true
 			}
 		}
 	}
